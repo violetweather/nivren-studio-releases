@@ -1,0 +1,85 @@
+name: Publish Windows developer assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Windows developer-build run ID
+        required: true
+        type: string
+      architecture:
+        description: Audited artifact to publish
+        required: true
+        default: x64
+        type: choice
+        options: [x64, arm64, all]
+
+permissions:
+  actions: read
+  contents: write
+
+env:
+  RELEASE_TAG: v1.132.0-developer.1
+  STUDIO_VERSION: 1.132.0-developer.1
+  CODE_OSS_REVISION: e283ece67eaec398d519e90d6dae4271c138491b
+
+jobs:
+  publish:
+    name: Verify and publish
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download selected audited candidates
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARCHITECTURE: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          case "$RUN_ID" in (*[!0-9]*|'') echo 'run_id must contain only digits' >&2; exit 2;; esac
+          mkdir -p candidates
+          if [[ "$ARCHITECTURE" == 'x64' || "$ARCHITECTURE" == 'all' ]]; then
+            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --name 'Nivren-Studio-Windows-x64-1.132.0-developer.1' \
+              --dir candidates/x64
+          fi
+          if [[ "$ARCHITECTURE" == 'arm64' || "$ARCHITECTURE" == 'all' ]]; then
+            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --name 'Nivren-Studio-Windows-ARM64-1.132.0-developer.1' \
+              --dir candidates/arm64
+          fi
+
+      - name: Verify candidates and publish release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          verify_and_publish() {
+            local directory="$1" expected_arch="$2" prefix="$3"
+            local archive="$directory/$prefix.zip"
+            local checksum="$directory/$prefix.sha256"
+            local manifest="$directory/$prefix.manifest.json"
+            local sbom="$directory/$prefix.sbom.spdx.json"
+            test -f "$archive" -a -f "$checksum" -a -f "$manifest" -a -f "$sbom"
+            (cd "$directory" && sha256sum --check "$prefix.sha256")
+            unzip -tq "$archive"
+            local artifact_hash manifest_hash sbom_hash package_count
+            artifact_hash="$(sha256sum "$archive" | cut -d' ' -f1)"
+            manifest_hash="$(jq -er --arg version "$STUDIO_VERSION" --arg arch "$expected_arch" --arg revision "$CODE_OSS_REVISION" \
+              'select(.version == $version and .architecture == $arch and .sourceRevision == $revision and .channel == "developer-preview" and .signed == false) | .sha256' "$manifest")"
+            sbom_hash="$(jq -er '.packages[] | select(.SPDXID == "SPDXRef-Package-Nivren-Studio") | .checksums[] | select(.algorithm == "SHA256") | .checksumValue' "$sbom")"
+            package_count="$(jq -er '.packages | length' "$sbom")"
+            test "$package_count" -gt 2
+            test "$artifact_hash" = "$manifest_hash"
+            test "$artifact_hash" = "$sbom_hash"
+            gh release upload "$RELEASE_TAG" "$archive" "$checksum" "$manifest" "$sbom" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          }
+
+          if [[ -d candidates/x64 ]]; then
+            verify_and_publish candidates/x64 x64 'Nivren-Studio-Windows-x64-1.132.0-developer.1'
+          fi
+          if [[ -d candidates/arm64 ]]; then
+            verify_and_publish candidates/arm64 arm64 'Nivren-Studio-Windows-ARM64-1.132.0-developer.1'
+          fi
