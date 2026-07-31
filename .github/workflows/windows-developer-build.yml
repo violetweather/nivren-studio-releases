@@ -57,8 +57,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Unable to restrict deploy-key ACLs' }
           $githubMeta = Invoke-RestMethod -Uri 'https://api.github.com/meta'
           [IO.File]::WriteAllLines($knownHosts, @($githubMeta.ssh_keys | ForEach-Object { "github.com $_" }), [Text.UTF8Encoding]::new($false))
-          $ssh = "$env:SystemRoot\System32\OpenSSH\ssh.exe"
-          $env:GIT_SSH_COMMAND = "$ssh -i `"$keyPath`" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=`"$knownHosts`""
+          $ssh = ("$env:SystemRoot\System32\OpenSSH\ssh.exe" -replace '\\', '/')
+          $keyForSsh = ($keyPath -replace '\\', '/')
+          $hostsForSsh = ($knownHosts -replace '\\', '/')
+          $env:GIT_SSH_COMMAND = "$ssh -i $keyForSsh -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$hostsForSsh"
           git clone --depth 1 git@github.com:violetweather/nivren-studio.git private-source
           if ($LASTEXITCODE -ne 0) { throw 'Unable to read the private source recipe' }
           Remove-Item Env:NIVREN_STUDIO_DEPLOY_KEY
