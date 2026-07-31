@@ -1,0 +1,163 @@
+name: Windows developer builds
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CODE_OSS_REVISION: e283ece67eaec398d519e90d6dae4271c138491b
+  STUDIO_VERSION: 1.132.0-developer.1
+
+jobs:
+  package:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            runner: windows-2022
+            npm_arch: x64
+            vscode_arch: x64
+            target: vscode-win32-x64-min
+            package: ../VSCode-win32-x64
+            artifact: Nivren-Studio-Windows-x64-1.132.0-developer.1
+            niv_asset: nivren-v0.10.0-beta.7-windows-x64.zip
+            runtime_dir: win32-x64
+            ripgrep_target: x86_64-pc-windows-msvc
+          - label: Windows ARM64
+            runner: windows-11-arm
+            npm_arch: arm64
+            vscode_arch: arm64
+            target: vscode-win32-arm64-min
+            package: ../VSCode-win32-arm64
+            artifact: Nivren-Studio-Windows-ARM64-1.132.0-developer.1
+            niv_asset: nivren-v0.10.0-beta.7-windows-arm64.zip
+            runtime_dir: win32-arm64
+            ripgrep_target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      npm_config_arch: ${{ matrix.npm_arch }}
+      VSCODE_ARCH: ${{ matrix.vscode_arch }}
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+    steps:
+      - name: Check out private source recipe
+        uses: actions/checkout@v5
+        with:
+          repository: violetweather/nivren-studio
+          ssh-key: ${{ secrets.NIVREN_STUDIO_DEPLOY_KEY }}
+          persist-credentials: false
+          path: private-source
+
+      - name: Reconstruct pinned Code-OSS source
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          test "$(git hash-object private-source/code-oss/patches/nivren-studio.patch)" = "3752a786a86cf70ac5bdd306498c691a6aa81df2"
+          git init code-oss-worktree
+          git -C code-oss-worktree remote add origin https://github.com/microsoft/vscode.git
+          git -C code-oss-worktree fetch --depth 1 origin "$CODE_OSS_REVISION"
+          git -C code-oss-worktree checkout --detach FETCH_HEAD
+          git -C code-oss-worktree apply ../private-source/code-oss/patches/nivren-studio.patch
+          cp -R private-source/code-oss/overlay/. code-oss-worktree/
+          test "$(git -C code-oss-worktree rev-parse HEAD)" = "$CODE_OSS_REVISION"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: code-oss-worktree/.nvmrc
+          cache: npm
+          cache-dependency-path: code-oss-worktree/package-lock.json
+
+      - name: Expose Windows SDK signing tools
+        shell: pwsh
+        run: |
+          $kitRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $preferred = Get-ChildItem $kitRoot -Filter signtool.exe -File -Recurse |
+            Where-Object { $_.FullName -match '\\${{ matrix.vscode_arch }}\\signtool\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $preferred) {
+            $preferred = Get-ChildItem $kitRoot -Filter signtool.exe -File -Recurse |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+          }
+          if (-not $preferred) { throw 'Windows SDK signtool.exe is unavailable' }
+          $preferred.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Using $($preferred.FullName)"
+
+      - name: Install locked dependencies
+        working-directory: code-oss-worktree
+        shell: bash
+        run: |
+          export TMPDIR="$RUNNER_TEMP" TMP="$RUNNER_TEMP" TEMP="$RUNNER_TEMP"
+          cache="$RUNNER_TEMP/vscode-ripgrep-cache-1.17.1"
+          archive="ripgrep-v15.0.1-${{ matrix.ripgrep_target }}.zip"
+          mkdir -p "$cache"
+          curl --fail --location --retry 3 "https://github.com/microsoft/ripgrep-prebuilt/releases/download/v15.0.1/$archive" --output "$cache/$archive"
+          npm ci
+
+      - name: Bundle matching Nivren toolchain
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 "https://github.com/violetweather/nivren/releases/download/v0.10.0-beta.7/${{ matrix.niv_asset }}" --output nivren-toolchain.zip
+          python -m zipfile -e nivren-toolchain.zip nivren-toolchain
+          niv_binary="$(find nivren-toolchain -type f -name niv.exe -print -quit)"
+          test -n "$niv_binary"
+          mkdir -p "code-oss-worktree/extensions/nivren-language-features/bin/${{ matrix.runtime_dir }}"
+          cp "$niv_binary" "code-oss-worktree/extensions/nivren-language-features/bin/${{ matrix.runtime_dir }}/niv.exe"
+
+      - name: Install locked Nivren extension dependencies
+        working-directory: code-oss-worktree
+        run: npm ci --prefix extensions/nivren-language-features --ignore-scripts
+
+      - name: Compile and typecheck Nivren integration
+        working-directory: code-oss-worktree
+        run: npm exec -- tsc -p extensions/nivren-language-features/tsconfig.json
+
+      - name: Test Nivren safety models
+        working-directory: code-oss-worktree
+        shell: bash
+        run: node --test extensions/nivren-language-features/test/*.test.ts
+
+      - name: Build Nivren Studio
+        working-directory: code-oss-worktree
+        run: npm run gulp ${{ matrix.target }}
+
+      - name: Audit identity and prohibited payloads
+        working-directory: code-oss-worktree
+        run: node scripts/nivren-audit-package.mjs "${{ matrix.package }}" "${{ matrix.vscode_arch }}"
+
+      - name: Archive and create release evidence
+        working-directory: code-oss-worktree
+        shell: pwsh
+        run: |
+          $archive = "${{ matrix.artifact }}.zip"
+          Compress-Archive -Path "${{ matrix.package }}" -DestinationPath $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Set-Content "${{ matrix.artifact }}.sha256" -Encoding utf8NoBOM
+          $env:SOURCE_DATE_EPOCH = git show -s --format=%ct $env:CODE_OSS_REVISION
+          node scripts/nivren-create-sbom.mjs . $archive "${{ matrix.artifact }}.sbom.spdx.json"
+          [ordered]@{
+            version = $env:STUDIO_VERSION
+            architecture = "${{ matrix.vscode_arch }}"
+            artifact = $archive
+            sha256 = $hash
+            sourceRevision = $env:CODE_OSS_REVISION
+            channel = 'developer-preview'
+            signed = $false
+          } | ConvertTo-Json | Set-Content "${{ matrix.artifact }}.manifest.json" -Encoding utf8NoBOM
+
+      - name: Upload audited release candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            code-oss-worktree/${{ matrix.artifact }}.zip
+            code-oss-worktree/${{ matrix.artifact }}.sha256
+            code-oss-worktree/${{ matrix.artifact }}.sbom.spdx.json
+            code-oss-worktree/${{ matrix.artifact }}.manifest.json
+          if-no-files-found: error
+          retention-days: 7
